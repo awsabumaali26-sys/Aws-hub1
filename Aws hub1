@@ -1,0 +1,364 @@
+-- Paste into the Roblox Studio Command Bar (not into a script), then press Enter
+local function install(class, name, parent, source)
+	local old = parent:FindFirstChild(name)
+	if old then old:Destroy() end
+	local new = Instance.new(class)
+	new.Name = name
+	new.Source = source
+	new.Parent = parent
+end
+
+install("Script", "AWSServer", game:GetService("ServerScriptService"), [==[
+-- Script  ->  ServerScriptService
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local ATTACK_RANGE, DAMAGE, COOLDOWN, RESPAWN = 7, 25, 0.45, 5
+
+local remote = Instance.new("RemoteEvent")
+remote.Name = "AWSAttack"
+remote:SetAttribute("Range", ATTACK_RANGE)
+remote:SetAttribute("Cooldown", COOLDOWN)
+remote.Parent = ReplicatedStorage
+
+local enemies = workspace:FindFirstChild("Enemies")
+if not enemies then
+	enemies = Instance.new("Folder")
+	enemies.Name = "Enemies"
+	enemies.Parent = workspace
+end
+
+-- Test dummies, created only when the folder is empty
+local function spawnDummy(position: Vector3)
+	local model = Instance.new("Model")
+	model.Name = "Bandit"
+
+	local root = Instance.new("Part")
+	root.Name = "HumanoidRootPart"
+	root.Size = Vector3.new(2, 4, 2)
+	root.Position = position
+	root.Anchored = true
+	root.Color = Color3.fromRGB(200, 70, 70)
+	root.Parent = model
+
+	local humanoid = Instance.new("Humanoid")
+	humanoid.RequiresNeck = false
+	humanoid.MaxHealth = 100
+	humanoid.Health = 100
+	humanoid.Parent = model
+
+	model.PrimaryPart = root
+	model.Parent = enemies
+
+	humanoid.Died:Once(function()
+		task.wait(1)
+		model:Destroy()
+		task.wait(RESPAWN)
+		spawnDummy(position)
+	end)
+end
+
+if #enemies:GetChildren() == 0 then
+	local spawnPoint = workspace:FindFirstChildOfClass("SpawnLocation")
+	local origin = spawnPoint and spawnPoint.Position or Vector3.zero
+	for i = 1, 6 do
+		spawnDummy(origin + Vector3.new((i - 3.5) * 10, 3, -30))
+	end
+end
+
+local function getValue(parent: Instance, name: string): IntValue
+	local value = parent:FindFirstChild(name)
+	if not value then
+		value = Instance.new("IntValue")
+		value.Name = name
+		value.Value = if name == "Level" then 1 else 0
+		value.Parent = parent
+	end
+	return value :: IntValue
+end
+
+local function setupStats(player: Player)
+	local stats = player:FindFirstChild("leaderstats")
+	if not stats then
+		stats = Instance.new("Folder")
+		stats.Name = "leaderstats"
+		stats.Parent = player
+	end
+	for _, name in {"Level", "XP", "Coins", "Kills"} do
+		getValue(stats, name)
+	end
+end
+
+Players.PlayerAdded:Connect(setupStats)
+for _, player in Players:GetPlayers() do
+	setupStats(player)
+end
+
+local lastAttack: {[Player]: number} = {}
+Players.PlayerRemoving:Connect(function(player)
+	lastAttack[player] = nil
+end)
+
+-- The server decides whether a hit is valid
+remote.OnServerEvent:Connect(function(player, target)
+	if typeof(target) ~= "Instance" or not target:IsA("Model") or target.Parent ~= enemies then
+		return
+	end
+	local now = os.clock()
+	if now - (lastAttack[player] or 0) < COOLDOWN then
+		return
+	end
+
+	local character = player.Character
+	local root = character and character:FindFirstChild("HumanoidRootPart")
+	local self = character and character:FindFirstChildOfClass("Humanoid")
+	local targetRoot = target:FindFirstChild("HumanoidRootPart")
+	local humanoid = target:FindFirstChildOfClass("Humanoid")
+	if not (root and self and targetRoot and humanoid) then
+		return
+	end
+	if self.Health <= 0 or humanoid.Health <= 0 then
+		return
+	end
+	if (root.Position - targetRoot.Position).Magnitude > ATTACK_RANGE + 3 then
+		return
+	end
+
+	lastAttack[player] = now
+	humanoid:TakeDamage(DAMAGE)
+
+	if humanoid.Health <= 0 then
+		local stats = player:FindFirstChild("leaderstats")
+		if not stats then
+			return
+		end
+		local level, xp = getValue(stats, "Level"), getValue(stats, "XP")
+		getValue(stats, "Kills").Value += 1
+		getValue(stats, "Coins").Value += 15
+		xp.Value += 40
+		while xp.Value >= level.Value * 100 do
+			xp.Value -= level.Value * 100
+			level.Value += 1
+		end
+	end
+end)
+]==])
+
+install("LocalScript", "AWSHub", game:GetService("StarterPlayer"):WaitForChild("StarterPlayerScripts"), [==[
+-- LocalScript  ->  StarterPlayer > StarterPlayerScripts
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local UserInputService = game:GetService("UserInputService")
+local PathfindingService = game:GetService("PathfindingService")
+
+local player = Players.LocalPlayer
+local remote = ReplicatedStorage:WaitForChild("AWSAttack")
+local enemies = workspace:WaitForChild("Enemies")
+
+local farming = false
+local generation = 0
+local searchRadius = 200
+
+local BG, PANEL = Color3.fromRGB(16, 18, 24), Color3.fromRGB(30, 34, 44)
+local CYAN, WHITE = Color3.fromRGB(0, 190, 230), Color3.fromRGB(235, 240, 245)
+
+local function make(class: string, props, parent: Instance)
+	local object = Instance.new(class)
+	for key, value in props do
+		object[key] = value
+	end
+	object.Parent = parent
+	return object
+end
+
+local function corner(object)
+	make("UICorner", {CornerRadius = UDim.new(0, 8)}, object)
+	return object
+end
+
+local function text(class, parent, label, x, y, w, h)
+	local props = {
+		Text = label, TextColor3 = WHITE, TextSize = 16, Font = Enum.Font.GothamMedium,
+		BackgroundColor3 = PANEL, BorderSizePixel = 0,
+		Position = UDim2.fromOffset(x, y), Size = UDim2.fromOffset(w, h),
+	}
+	return corner(make(class, props, parent))
+end
+
+local gui = make("ScreenGui", {Name = "AWSHub", ResetOnSpawn = false}, player:WaitForChild("PlayerGui"))
+local window = corner(make("Frame", {
+	AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5),
+	Size = UDim2.fromOffset(360, 250), BackgroundColor3 = BG, ClipsDescendants = true,
+}, gui))
+
+local scale = make("UIScale", {}, window)
+local camera = workspace.CurrentCamera
+local function rescale()
+	local size = camera.ViewportSize
+	scale.Scale = math.clamp(math.min(size.X / 420, size.Y / 320), 0.6, 1.2)
+end
+camera:GetPropertyChangedSignal("ViewportSize"):Connect(rescale)
+rescale()
+
+local title = text("TextLabel", window, "AWS Hub", 8, 8, 300, 36)
+title.TextColor3 = CYAN
+title.Active = true
+local minimize = text("TextButton", window, "-", 316, 8, 36, 36)
+
+local pages = {}
+for i, name in {"Farm", "Stats", "Settings"} do
+	local tab = text("TextButton", window, name, 8, 52 + (i - 1) * 44, 90, 38)
+	local page = make("Frame", {
+		Position = UDim2.fromOffset(106, 52), Size = UDim2.fromOffset(246, 190),
+		BackgroundTransparency = 1, Visible = i == 1,
+	}, window)
+	pages[name] = page
+	tab.Activated:Connect(function()
+		for _, other in pages do
+			other.Visible = other == page
+		end
+	end)
+end
+
+local toggle = text("TextButton", pages.Farm, "Auto Farm: OFF", 0, 0, 246, 50)
+local status = text("TextLabel", pages.Farm, "Stopped", 0, 58, 246, 40)
+local statsLabel = text("TextLabel", pages.Stats, "Loading...", 0, 0, 246, 130)
+local radiusLabel = text("TextLabel", pages.Settings, "Radius: 200", 0, 0, 246, 40)
+local less = text("TextButton", pages.Settings, "- 50", 0, 48, 119, 44)
+local more = text("TextButton", pages.Settings, "+ 50", 127, 48, 119, 44)
+
+local function setRadius(value)
+	searchRadius = math.clamp(value, 50, 1000)
+	radiusLabel.Text = "Radius: " .. searchRadius
+end
+less.Activated:Connect(function() setRadius(searchRadius - 50) end)
+more.Activated:Connect(function() setRadius(searchRadius + 50) end)
+
+local minimized = false
+minimize.Activated:Connect(function()
+	minimized = not minimized
+	window.Size = UDim2.fromOffset(360, if minimized then 52 else 250)
+	minimize.Text = if minimized then "+" else "-"
+end)
+
+-- Touch and mouse dragging
+local dragInput, dragStart, startPosition
+title.InputBegan:Connect(function(input)
+	if input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseButton1 then
+		dragInput, dragStart, startPosition = input, input.Position, window.Position
+	end
+end)
+UserInputService.InputChanged:Connect(function(input)
+	if not dragInput then return end
+	local isMouse = dragInput.UserInputType == Enum.UserInputType.MouseButton1
+		and input.UserInputType == Enum.UserInputType.MouseMovement
+	if input == dragInput or isMouse then
+		local delta = input.Position - dragStart
+		window.Position = startPosition + UDim2.fromOffset(delta.X, delta.Y)
+	end
+end)
+UserInputService.InputEnded:Connect(function(input)
+	if dragInput and (input == dragInput or input.UserInputType == Enum.UserInputType.MouseButton1) then
+		dragInput = nil
+	end
+end)
+
+local function getCharacter()
+	local character = player.Character
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	local root = character and character:FindFirstChild("HumanoidRootPart")
+	if humanoid and root and humanoid.Health > 0 then
+		return humanoid, root
+	end
+	return nil, nil
+end
+
+local function findTarget(position: Vector3)
+	local best, bestRoot, bestDistance = nil, nil, searchRadius
+	for _, model in enemies:GetChildren() do
+		local humanoid = model:FindFirstChildOfClass("Humanoid")
+		local root = model:FindFirstChild("HumanoidRootPart")
+		if humanoid and root and humanoid.Health > 0 then
+			local distance = (root.Position - position).Magnitude
+			if distance <= bestDistance then
+				best, bestRoot, bestDistance = model, root, distance
+			end
+		end
+	end
+	return best, bestRoot, bestDistance
+end
+
+local function moveTowards(humanoid, root, goal: Vector3)
+	local path = PathfindingService:CreatePath({AgentCanJump = true, WaypointSpacing = 4})
+	local ok = pcall(path.ComputeAsync, path, root.Position, goal)
+	if not farming then return end
+	if ok and path.Status == Enum.PathStatus.Success then
+		local points = path:GetWaypoints()
+		local point = points[3] or points[#points]
+		if point then
+			if point.Action == Enum.PathWaypointAction.Jump then
+				humanoid.Jump = true
+			end
+			humanoid:MoveTo(point.Position)
+			return
+		end
+	end
+	humanoid:MoveTo(goal) -- fallback: walk straight
+end
+
+local function farmLoop(myGeneration: number)
+	while farming and generation == myGeneration do
+		local humanoid, root = getCharacter()
+		if not humanoid then
+			status.Text = "Waiting for respawn"
+			task.wait(0.5)
+			continue
+		end
+
+		local target, targetRoot, distance = findTarget(root.Position)
+		if not target then
+			status.Text = "No enemies in range"
+			task.wait(0.5)
+		elseif distance > remote:GetAttribute("Range") then
+			status.Text = `Moving to {target.Name} ({math.floor(distance)})`
+			moveTowards(humanoid, root, targetRoot.Position)
+			task.wait(0.2)
+		else
+			status.Text = "Attacking " .. target.Name
+			humanoid:MoveTo(root.Position)
+			remote:FireServer(target)
+			task.wait(remote:GetAttribute("Cooldown") + 0.05)
+		end
+	end
+end
+
+toggle.Activated:Connect(function()
+	farming = not farming
+	generation += 1
+	toggle.Text = "Auto Farm: " .. (if farming then "ON" else "OFF")
+	toggle.BackgroundColor3 = if farming then CYAN else PANEL
+	if farming then
+		task.spawn(farmLoop, generation)
+	else
+		local humanoid, root = getCharacter()
+		if humanoid then
+			humanoid:MoveTo(root.Position)
+		end
+		status.Text = "Stopped"
+	end
+end)
+
+task.spawn(function()
+	local stats = player:WaitForChild("leaderstats")
+	while gui.Parent do
+		local lines = {}
+		for _, value in stats:GetChildren() do
+			table.insert(lines, `{value.Name}: {value.Value}`)
+		end
+		statsLabel.Text = table.concat(lines, "\n")
+		task.wait(0.5)
+	end
+end)
+]==])
+
+print("AWS Hub installed. Press Play.")
